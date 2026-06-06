@@ -356,8 +356,18 @@ class ONNXModel:
         """Update initializer."""
         old_tensor = self.get_initializer(tensor)
         self.remove_initializer(old_tensor)
-        dims = old_tensor.dims
         data_type = old_tensor.data_type
+        # The new array is authoritative for the shape. SmoothQuant scale folding can absorb a
+        # per-channel scale into a scalar/constant parent op (e.g. a Mul in DeBERTa-v2 disentangled
+        # attention), growing the element count; reusing the old (now stale) dims would declare a
+        # size-N buffer as shape () and corrupt the initializer (a later to_array then raises
+        # "cannot reshape array of size N into shape ()"). Keep the old dims when the element count
+        # is unchanged (no behaviour change for the common in-place weight update), otherwise adopt
+        # the array's shape.
+        old_count = 1
+        for d in old_tensor.dims:
+            old_count *= d
+        dims = list(array.shape) if array.size != old_count else old_tensor.dims
         new_tensor = (
             onnx.helper.make_tensor(tensor, data_type, dims, array.flatten().tolist())
             if not raw

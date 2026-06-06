@@ -244,14 +244,31 @@ class Smoother:
     def _build_absorb_function(self):
         """Build function mapping for scale folding."""
 
+        def _to_arr(name):
+            tensor = self.model.get_initializer(name)
+            return (
+                onnx.numpy_helper.to_array(tensor, os.path.dirname(self.model.model_path))
+                if self.model.model_path is not None
+                else onnx.numpy_helper.to_array(tensor)
+            )
+
+        def _broadcastable(arr, sc):
+            # A fold is only valid when the per-channel scale broadcasts against the op's
+            # constant. DeBERTa-v2 disentangled attention exposes foldable ops whose constant
+            # channel dim differs from the smooth scale (e.g. 768 vs 3072); absorbing there
+            # would corrupt the graph, so such folds are skipped and the smooth Mul is left in
+            # place (functionally identical, just unfolded).
+            try:
+                np.broadcast_shapes(np.asarray(arr).shape, np.asarray(sc).shape)
+                return True
+            except ValueError:
+                return False
+
         def norm(node, scale):  # pragma: no cover
+            if any(not _broadcastable(_to_arr(node.input[idx]), scale) for idx in [1, 2]):
+                return False
             for idx in [1, 2]:
-                tensor = self.model.get_initializer(node.input[idx])
-                new_tensor = (
-                    onnx.numpy_helper.to_array(tensor, os.path.dirname(self.model.model_path)) * scale
-                    if self.model.model_path is not None
-                    else onnx.numpy_helper.to_array(tensor) * scale
-                )
+                new_tensor = _to_arr(node.input[idx]) * scale
                 self.model.set_initializer(node.input[idx], new_tensor)
                 self.tensor_scales_info[node.input[idx]] = (
                     1.0 / scale
@@ -261,48 +278,40 @@ class Smoother:
             return True
 
         def mul(node, scale):  # pragma: no cover
-            if all([self.model.get_initializer(inp) is None for inp in node.input]):
+            inits = [inp for inp in node.input if self.model.get_initializer(inp) is not None]
+            if not inits:
                 return False
-            for inp in node.input:
-                if self.model.get_initializer(inp) is not None:
-                    key = node.input[0].split("_smooth_output")[0]
-                    tensor = self.model.get_initializer(inp)
-                    new_tensor = (
-                        onnx.numpy_helper.to_array(tensor, os.path.dirname(self.model.model_path)) * scale
-                        if self.model.model_path is not None
-                        else onnx.numpy_helper.to_array(tensor) * scale
-                    )
-                    self.model.set_initializer(inp, new_tensor)
-                    self.tensor_scales_info[key] = (
-                        1.0 / scale
-                        if key not in self.tensor_scales_info
-                        else 1.0 / scale * self.tensor_scales_info[key]
-                    )
+            if any(not _broadcastable(_to_arr(inp), scale) for inp in inits):
+                return False
+            for inp in inits:
+                key = node.input[0].split("_smooth_output")[0]
+                new_tensor = _to_arr(inp) * scale
+                self.model.set_initializer(inp, new_tensor)
+                self.tensor_scales_info[key] = (
+                    1.0 / scale
+                    if key not in self.tensor_scales_info
+                    else 1.0 / scale * self.tensor_scales_info[key]
+                )
             return True
 
         def conv(node, scale):  # pragma: no cover
             if len(node.input) > 2:
-                if self.model.get_initializer(node.input[2]) is not None:
-                    tensor = self.model.get_initializer(node.input[2])
-                    new_tensor = (
-                        onnx.numpy_helper.to_array(tensor, os.path.dirname(self.model.model_path)) * scale
-                        if self.model.model_path is not None
-                        else onnx.numpy_helper.to_array(tensor) * scale
-                    )
+                has_bias = self.model.get_initializer(node.input[2]) is not None
+                wscale = scale.reshape(-1, 1, 1, 1)
+                if has_bias and not _broadcastable(_to_arr(node.input[2]), scale):
+                    return False
+                if not _broadcastable(_to_arr(node.input[1]), wscale):
+                    return False
+                if has_bias:
+                    new_tensor = _to_arr(node.input[2]) * scale
                     self.model.set_initializer(node.input[2], new_tensor)
                     self.tensor_scales_info[node.input[2]] = 1.0 / scale
-                scale = scale.reshape(-1, 1, 1, 1)
-                tensor = self.model.get_initializer(node.input[1])
-                new_tensor = (
-                    onnx.numpy_helper.to_array(tensor, os.path.dirname(self.model.model_path)) * scale
-                    if self.model.model_path is not None
-                    else onnx.numpy_helper.to_array(tensor) * scale
-                )
+                new_tensor = _to_arr(node.input[1]) * wscale
                 self.model.set_initializer(node.input[1], new_tensor)
                 self.tensor_scales_info[node.input[1]] = (
-                    1.0 / scale
+                    1.0 / wscale
                     if node.input[1] not in self.tensor_scales_info
-                    else self.tensor_scales_info[node.input[1]] * 1.0 / scale
+                    else self.tensor_scales_info[node.input[1]] * 1.0 / wscale
                 )
             return True
 
@@ -315,7 +324,11 @@ class Smoother:
             "Gemm": mul,
             "Conv": conv,
             "FusedConv": conv,
-            "Mul": mul,
+            # "Mul" intentionally excluded: folding a per-channel smooth scale into a generic
+            # elementwise Mul (DeBERTa-v2 pooler GELU, disentangled-attention scalar Muls) is the
+            # fragile case - it promotes a scalar constant to a vector and breaks the node's
+            # broadcast (onnxruntime ShapeInferenceError). Canonical SmoothQuant only folds into the
+            # preceding Linear/LayerNorm; the smooth Mul on a Mul parent is simply left unfolded.
         }
 
     def _fold_scale(self, scales):
